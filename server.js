@@ -1,6 +1,8 @@
-// E:\ChatterSync\server.js - GUARANTEED LAUNCH VERSION
+// E:\ChatterSync\server.js - FINAL COMPLETE AND STABLE VERSION
 
+// Load environment variables (even if it fails, the URI is hardcoded below)
 require('dotenv').config();
+
 const express = require('express');
 const mongoose = require('mongoose');
 const http = require('http'); 
@@ -17,43 +19,43 @@ const app = express();
 const server = http.createServer(app); 
 const PORT = process.env.PORT || 5000;
 
-// --- CRITICAL HARD-CODED CONFIGURATION ---
-// The connection string is placed directly here to bypass the .env reading error.
-const MONGO_URI_ATLAS = "mongodb+srv://srivishnu2511_db_user:FZIU3rqVrSrndeyn@cluster0.ddznw4n.mongodb.net/chatter_db?retryWrites=true&w=majority&appName=Cluster0"; 
-
-// JWT_SECRET is loaded from .env, but we provide a fallback for stability.
+// --- CRITICAL CONFIGURATION (Hard-coded for stability) ---
 const JWT_SECRET = process.env.JWT_SECRET || 'a-fallback-secret-for-expo-12345'; 
+
+// The MongoDB Atlas connection string is placed directly here to guarantee server launch.
+const MONGO_URI_ATLAS = "mongodb+srv://srivishnu2511_db_user:FZIU3rqVrSrndeyn@cluster0.ddznw4n.mongodb.net/chatter_db?retryWrites=true&w=majority&appName=Cluster0"; 
 // ----------------------------------------
 
+// --- Global State for Online Users ---
+// Maps MongoDB User ID to Socket ID
+const onlineUsers = new Map(); 
+const ALLOWED_ORIGINS = ["http://localhost:3000", "http://localhost:3001"]; // Allow both ports
 
 // --- Express Middleware ---
 app.use(cors({
-    origin: "http://localhost:3000", 
-    methods: ["GET", "POST"]
+    origin: ALLOWED_ORIGINS,
+    methods: ["GET", "POST", "DELETE"] 
 }));
 app.use(express.json());
 
 // 1. Initialize Socket.io
 const io = new Server(server, {
     cors: {
-        origin: "http://localhost:3000",
+        origin: ALLOWED_ORIGINS,
         methods: ["GET", "POST"],
     },
 });
 
 // 2. Database Connection
-// Mongoose connection will now use the hard-coded URI above.
 mongoose.connect(MONGO_URI_ATLAS)
     .then(() => console.log('✅ MongoDB Atlas connected successfully. Server is stable!'))
     .catch(err => {
-        console.error('❌ FATAL ERROR: MongoDB connection failed. URI/Whitelisting is likely the issue.');
+        console.error('❌ FATAL ERROR: MongoDB connection failed. Please check the hard-coded URI and Atlas IP Whitelist.');
         console.error(err);
         process.exit(1);
     });
 
-// === Authentication Routes (rest of logic remains the same) ===
-
-// SIGNUP Route
+// === Authentication Routes ===
 app.post('/api/auth/signup', async (req, res) => {
     const { username, name, password } = req.body;
     try {
@@ -70,7 +72,7 @@ app.post('/api/auth/signup', async (req, res) => {
         const payload = { user: { id: user.id, name: user.name, username: user.username } };
         jwt.sign(payload, JWT_SECRET, { expiresIn: '1h' }, (err, token) => {
             if (err) throw err;
-            res.json({ token, name: user.name, username: user.username });
+            res.json({ token, name: user.name, username: user.username, id: user.id }); 
         });
     } catch (err) {
         console.error("Signup error:", err.message);
@@ -78,7 +80,6 @@ app.post('/api/auth/signup', async (req, res) => {
     }
 });
 
-// LOGIN Route
 app.post('/api/auth/login', async (req, res) => {
     const { username, password } = req.body;
     try {
@@ -94,7 +95,7 @@ app.post('/api/auth/login', async (req, res) => {
         const payload = { user: { id: user.id, name: user.name, username: user.username } };
         jwt.sign(payload, JWT_SECRET, { expiresIn: '1h' }, (err, token) => {
             if (err) throw err;
-            res.json({ token, name: user.name, username: user.username });
+            res.json({ token, name: user.name, username: user.username, id: user.id }); 
         });
     } catch (err) {
         console.error("Login error:", err.message);
@@ -102,36 +103,109 @@ app.post('/api/auth/login', async (req, res) => {
     }
 });
 
+// === API Routes for User/Message Management ===
 
-// === API Routes for Message History ===
-app.get('/api/messages/:roomName', async (req, res) => {
+// User Search Route (Filters by query and excludes current user)
+app.get('/api/users/search/:username', async (req, res) => {
+    const query = req.params.username;
+    const excludeUsername = req.query.exclude; 
+    
     try {
-        const messages = await Message.find({ room: req.params.roomName }).sort({ timestamp: 1 });
+        const users = await User.find({ 
+            username: { $regex: '^' + query, $options: 'i' },
+            username: { $ne: excludeUsername } 
+        }).select('username name _id'); 
+
+        // Add online status to search results
+        const usersWithStatus = users.map(user => ({
+            ...user.toObject(),
+            isOnline: onlineUsers.has(user._id.toString()) 
+        }));
+        
+        res.json(usersWithStatus);
+    } catch (err) {
+        console.error("User search error:", err);
+        res.status(500).send('Server error during user search');
+    }
+});
+
+// Message History Route
+app.get('/api/messages/:conversationId', async (req, res) => {
+    try {
+        const messages = await Message.find({ conversationId: req.params.conversationId })
+                                    .sort({ timestamp: 1 });
         res.status(200).json(messages);
     } catch (error) {
-        console.error("History retrieval error:", error.message);
+        console.error('History retrieval error:', error.message);
         res.status(500).json({ error: 'Failed to retrieve messages.' });
+    }
+});
+
+// NEW ROUTE: Delete Message
+app.delete('/api/messages/:messageId', async (req, res) => {
+    try {
+        const result = await Message.findByIdAndDelete(req.params.messageId);
+        if (!result) return res.status(404).json({ msg: "Message not found" });
+
+        // Broadcast deletion event to all clients in the conversation
+        io.to(result.conversationId).emit('message_deleted', req.params.messageId);
+
+        res.json({ msg: "Message deleted successfully" });
+    } catch (error) {
+        console.error("Deletion error:", error.message);
+        res.status(500).send('Server error during message deletion');
     }
 });
 
 
 // === Socket.io Real-Time Handler (The Core) ===
+
+// Helper to broadcast updated online list to ALL users
+const broadcastOnlineStatus = () => {
+    const onlineIds = Array.from(onlineUsers.keys());
+    io.emit('online_users', onlineIds);
+};
+
 io.on('connection', (socket) => {
-    socket.on('join_room', (roomName) => {
-        socket.join(roomName);
+    let currentUserId = null; 
+
+    // User connects and registers their online status
+    socket.on('register_online', (userId) => {
+        currentUserId = userId;
+        onlineUsers.set(userId, socket.id);
+        broadcastOnlineStatus(); 
     });
 
+    // User joins a private conversation room
+    socket.on('join_conversation', (conversationId) => {
+        socket.join(conversationId);
+    });
+    
+    // Typing Indicator Logic
+    socket.on('typing_start', ({ conversationId, username }) => {
+        socket.to(conversationId).emit('typing_status', { username, isTyping: true });
+    });
+
+    socket.on('typing_stop', ({ conversationId, username }) => {
+        socket.to(conversationId).emit('typing_status', { username, isTyping: false });
+    });
+
+    // Message Sending
     socket.on('send_message', async (data) => {
-        if (!data.user || !data.text || !data.room) return; 
+        if (!data.user || !data.text || !data.conversationId) return; 
         
         const newMessage = new Message(data);
         await newMessage.save();
 
-        io.to(data.room).emit('receive_message', newMessage); 
+        io.to(data.conversationId).emit('receive_message', newMessage); 
     });
-
+    
+    // User disconnects
     socket.on('disconnect', () => {
-        // Logic to handle user departure
+        if (currentUserId) {
+            onlineUsers.delete(currentUserId);
+            broadcastOnlineStatus(); 
+        }
     });
 });
 
